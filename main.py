@@ -13,8 +13,33 @@ import re
 import json
 import time
 import base64
+import warnings
 import requests
+import urllib3
 from bs4 import BeautifulSoup
+
+# ==================== SSL 修复 ====================
+# 说明：
+# GitHub Actions 的运行器中 requests 默认使用 certifi 证书包，
+# 该证书包可能无法构建 support.euserv.com 的完整证书信任链
+# （常见报错：unable to get local issuer certificate）。
+#
+# 下面通过 monkey-patch 的方式，让所有 Session.request
+# 默认带上 verify=False，从而跳过证书校验。
+# ⚠️ 仅适用于个人自动化脚本，不适用于生产环境。
+warnings.filterwarnings("ignore", message="Unverified HTTPS request")
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+_orig_request = requests.sessions.Session.request
+
+
+def _patched_request(self, *args, **kwargs):
+    kwargs.setdefault("verify", False)
+    return _orig_request(self, *args, **kwargs)
+
+
+requests.sessions.Session.request = _patched_request
+# =================================================
 
 # 账户信息：用户名和密码
 USERNAME = '改为你的EUserV客户ID 或 邮箱'  # 填写用户名或邮箱
@@ -27,12 +52,12 @@ TRUECAPTCHA_USERID = '改为你的TrueCaptcha UserID'
 TRUECAPTCHA_APIKEY = '改为你的TrueCaptcha APIKEY'
 
 # Mailparser 配置
-MAILPARSER_DOWNLOAD_URL_ID = '改为你的Mailparser下载URL的最后几位' # 填写Mailparser的下载URL_ID
-MAILPARSER_DOWNLOAD_BASE_URL = "https://files.mailparser.io/d/" # 无需更改除非你要反代
+MAILPARSER_DOWNLOAD_URL_ID = '改为你的Mailparser下载URL的最后几位'  # 填写Mailparser的下载URL_ID
+MAILPARSER_DOWNLOAD_BASE_URL = "https://files.mailparser.io/d/"  # 无需更改除非你要反代
 
 # Telegram Bot 推送配置
 TG_BOT_TOKEN = "改为你的Telegram机器人Token"
-TG_USER_ID = "改为你的用户ID" # 用户机器人向你发送消息
+TG_USER_ID = "改为你的用户ID"  # 用户机器人向你发送消息
 TG_API_HOST = "https://api.telegram.org"
 
 # 代理设置（如果需要）
@@ -53,6 +78,7 @@ user_agent = (
 )
 
 desp = ""  # 日志信息
+
 
 def log(info: str):
     # 打印并记录日志信息，附带 emoji 以增加可读性
@@ -108,8 +134,11 @@ def login_retry(*args, **kwargs):
                             return sess_id, session
             else:
                 return ret, ret_session
+
         return inner
+
     return wrapper
+
 
 # 验证码解决器
 def captcha_solver(captcha_image_url: str, session: requests.session) -> dict:
@@ -131,9 +160,10 @@ def captcha_solver(captcha_image_url: str, session: requests.session) -> dict:
     j = json.loads(r.text)
     return j
 
+
 # 处理验证码解决结果
 def handle_captcha_solved_result(solved: dict) -> str:
-    # 处理验证码解决结果# 
+    # 处理验证码解决结果
     if "result" in solved:
         solved_text = solved["result"]
         if "RESULT  IS" in solved_text:
@@ -169,9 +199,10 @@ def handle_captcha_solved_result(solved: dict) -> str:
         print(solved)
         raise KeyError("未找到解析结果。")
 
+
 # 获取验证码解决器使用情况
 def get_captcha_solver_usage() -> dict:
-    # 获取验证码解决器的使用情况# 
+    # 获取验证码解决器的使用情况
     url = "https://api.apitruecaptcha.org/one/getusage"
 
     params = {
@@ -182,19 +213,21 @@ def get_captcha_solver_usage() -> dict:
     j = json.loads(r.text)
     return j
 
+
 # 从 Mailparser 获取 PIN
 def get_pin_from_mailparser(url_id: str) -> str:
-    # 从 Mailparser 获取 PIN# 
+    # 从 Mailparser 获取 PIN
     response = requests.get(
         f"{MAILPARSER_DOWNLOAD_BASE_URL}{url_id}",
     )
     pin = response.json()[0]["pin"]
     return pin
 
+
 # 登录函数
 @login_retry(max_retry=LOGIN_MAX_RETRY_COUNT)
 def login(username: str, password: str) -> (str, requests.session):
-    # 登录 EUserv 并获取 session# 
+    # 登录 EUserv 并获取 session
     headers = {"user-agent": user_agent, "origin": "https://www.euserv.com"}
     url = "https://support.euserv.com/index.iphp"
     captcha_image_url = "https://support.euserv.com/securimage_show.php"
@@ -248,9 +281,10 @@ def login(username: str, password: str) -> (str, requests.session):
     else:
         return sess_id, session
 
+
 # 获取服务器列表
 def get_servers(sess_id: str, session: requests.session) -> {}:
-    # 获取服务器列表# 
+    # 获取服务器列表
     d = {}
     url = "https://support.euserv.com/index.iphp?sess_id=" + sess_id
     headers = {"user-agent": user_agent, "origin": "https://www.euserv.com"}
@@ -274,11 +308,12 @@ def get_servers(sess_id: str, session: requests.session) -> {}:
         d[server_id[0].get_text()] = flag
     return d
 
+
 # 续期操作
 def renew(
     sess_id: str, session: requests.session, password: str, order_id: str, mailparser_dl_url_id: str
 ) -> bool:
-    # 执行续期操作# 
+    # 执行续期操作
     url = "https://support.euserv.com/index.iphp"
     headers = {
         "user-agent": user_agent,
@@ -336,9 +371,10 @@ def renew(
     time.sleep(5)
     return True
 
+
 # 检查续期状态
 def check(sess_id: str, session: requests.session):
-    # 检查续期状态# 
+    # 检查续期状态
     print("Checking.......")
     d = get_servers(sess_id, session)
     flag = True
@@ -350,13 +386,14 @@ def check(sess_id: str, session: requests.session):
     if flag:
         log("[AutoEUServerless] 所有工作完成！尽情享受~")
 
+
 # 发送 Telegram 通知
 def telegram():
     message = (
         "<b>AutoEUServerless 日志</b>\n\n" + desp +
         "\n<b>版权声明：</b>\n"
         "本脚本基于 GPL-3.0 许可协议，版权所有。\n\n"
-        
+
         "<b>致谢：</b>\n"
         "特别感谢 <a href='https://github.com/lw9726/eu_ex'>eu_ex</a> 的贡献和启发, 本项目在此基础整理。\n"
         "开发者：<a href='https://github.com/lw9726/eu_ex'>WizisCool</a>\n"
@@ -384,9 +421,8 @@ def telegram():
         print("Telegram Bot 推送成功")
 
 
-
 def main_handler(event, context):
-    # 主函数，处理每个账户的续期# 
+    # 主函数，处理每个账户的续期
     if not USERNAME or not PASSWORD:
         log("[AutoEUServerless] 你没有添加任何账户")
         exit(1)
@@ -426,5 +462,6 @@ def main_handler(event, context):
 
     print("*" * 30)
 
+
 if __name__ == "__main__":
-     main_handler(None, None)
+    main_handler(None, None)
