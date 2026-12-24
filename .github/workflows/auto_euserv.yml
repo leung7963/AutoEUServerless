@@ -20,6 +20,7 @@ jobs:
 
     - name: Install dependencies
       run: |
+        pip install --upgrade certifi requests
         pip install requests beautifulsoup4
         git clone https://github.com/leung7963/ddddocr.git
         cd ddddocr
