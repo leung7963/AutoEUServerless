@@ -9,37 +9,83 @@ euserv 自动续期脚本
 * 日志信息格式化
 """
 
+import os
 import re
 import json
 import time
+import ssl
 import base64
 import warnings
 import requests
 import urllib3
+from requests.adapters import HTTPAdapter
+from urllib3.util.ssl_ import create_urllib3_context
 from bs4 import BeautifulSoup
 
-# ==================== SSL 修复 ====================
-# 说明：
-# GitHub Actions 的运行器中 requests 默认使用 certifi 证书包，
-# 该证书包可能无法构建 support.euserv.com 的完整证书信任链
-# （常见报错：unable to get local issuer certificate）。
-#
-# 下面通过 monkey-patch 的方式，让所有 Session.request
-# 默认带上 verify=False，从而跳过证书校验。
-# ⚠️ 仅适用于个人自动化脚本，不适用于生产环境。
+# ==================== SSL 修复（彻底版）====================
+# 背景：
+# GitHub Actions 运行器上 requests 默认使用 certifi 证书包，
+# 该包无法构建 support.euserv.com 的完整信任链，导致
+# "unable to get local issuer certificate" 错误。
+# 下面做 4 层兜底，确保所有 HTTPS 请求彻底跳过证书校验。
+
+# 第 1 层：清除可能干扰 verify=False 的环境变量
+for _var in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+    os.environ.pop(_var, None)
+
+# 关闭警告刷屏
 warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-_orig_request = requests.sessions.Session.request
+
+# 第 2 层：自定义 Adapter，在 poolmanager 层面禁用 SSL 校验
+class _InsecureAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        ctx = create_urllib3_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        kwargs["ssl_context"] = ctx
+        return super().init_poolmanager(*args, **kwargs)
 
 
-def _patched_request(self, *args, **kwargs):
-    kwargs.setdefault("verify", False)
-    return _orig_request(self, *args, **kwargs)
+# 第 3 层：patch HTTPAdapter.cert_verify，让它成为 no-op
+def _noop_cert_verify(self, conn, url, verify, cert):
+    try:
+        # 如果连接对象已有 ssl_context，一并改成不校验
+        if getattr(conn, "ssl_context", None) is not None:
+            conn.ssl_context.check_hostname = False
+            conn.ssl_context.verify_mode = ssl.CERT_NONE
+        conn.cert_reqs = "CERT_NONE"
+        conn.ca_certs = None
+        conn.ca_cert_dir = None
+        conn.assert_hostname = False
+    except Exception:
+        pass
 
 
-requests.sessions.Session.request = _patched_request
-# =================================================
+HTTPAdapter.cert_verify = _noop_cert_verify
+
+# 第 4 层：全局替换 Session 类
+_orig_Session = requests.sessions.Session
+
+
+class _PatchedSession(_orig_Session):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.verify = False
+        adapter = _InsecureAdapter()
+        self.mount("https://", adapter)
+        self.mount("http://", adapter)
+
+    def request(self, *args, **kwargs):
+        kwargs.setdefault("verify", False)
+        return super().request(*args, **kwargs)
+
+
+requests.sessions.Session = _PatchedSession
+requests.Session = _PatchedSession
+# ==================== SSL 修复结束 ====================
+
 
 # 账户信息：用户名和密码
 USERNAME = '改为你的EUserV客户ID 或 邮箱'  # 填写用户名或邮箱
