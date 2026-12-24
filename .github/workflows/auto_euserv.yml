@@ -26,6 +26,8 @@ jobs:
     - name: Install dependencies
       run: |
         pip install --upgrade certifi requests
+        pip install cert-trust
+        cert-trust enable  # 启用系统 CA 信任
         pip install requests beautifulsoup4
         git clone https://github.com/leung7963/ddddocr.git
         cd ddddocr
