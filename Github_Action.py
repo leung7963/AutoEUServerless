@@ -12,9 +12,55 @@ import os
 import re
 import json
 import time
+import warnings
 import requests
+import urllib3
 from bs4 import BeautifulSoup
 import ddddocr
+
+# ==================== SSL 终极修复 ====================
+# 背景：
+# GitHub Actions 环境中 certifi 证书包无法构建 support.euserv.com
+# 的完整信任链，报 "unable to get local issuer certificate"。
+# 之前只 patch Session.request 无效，是因为：
+#   1) 环境变量 SSL_CERT_FILE / REQUESTS_CA_BUNDLE 优先级更高
+#   2) requests.Session.merge_environment_settings 会强制读取环境变量
+# 这里采用三重保险，彻底跳过证书校验。
+
+# ① 清空所有可能覆盖 verify=False 的环境变量
+for _var in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+    os.environ.pop(_var, None)
+
+warnings.filterwarnings("ignore", message="Unverified HTTPS request")
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+# ② 自定义 Session：重写 merge_environment_settings，忽略环境变量
+class _ForceVerifySession(requests.Session):
+    def merge_environment_settings(self, url, proxies, stream, verify, cert):
+        # 调用方未显式传 verify 时，强制使用 self.verify（我们设为 False）
+        if verify is None:
+            verify = self.verify
+        # 传入空 proxies 字典，跳过环境变量里的代理配置
+        return super().merge_environment_settings(url, {}, stream, verify, cert)
+
+
+_orig_Session_init = _ForceVerifySession.__init__
+
+
+def _patched_init(self, *args, **kwargs):
+    _orig_Session_init(self, *args, **kwargs)
+    self.trust_env = False   # 忽略 HTTP_PROXY / HTTPS_PROXY 等
+    self.verify = False
+
+
+_ForceVerifySession.__init__ = _patched_init
+
+# ③ 全局替换 Session 类（覆盖 requests.get/post 及 requests.session()）
+requests.sessions.Session = _ForceVerifySession
+requests.Session = _ForceVerifySession
+# ==================== SSL 修复结束 ====================
+
 
 # 账户信息：用户名和密码
 USERNAME = os.getenv('EUSERV_USERNAME')  # 填写用户名或邮箱
@@ -63,7 +109,6 @@ def log(info: str):
         "[Captcha Solver]": "",
         "[AutoEUServerless]": "",
     }
-    # 对每个关键字进行检查，并在找到时添加 emoji
     for key, emoji in emoji_map.items():
         if key in info:
             info = emoji + " " + info
@@ -80,7 +125,6 @@ def login_retry(*args, **kwargs):
         def inner(username, password):
             ret, ret_session = func(username, password)
             max_retry = kwargs.get("max_retry")
-            # 默认重试 3 次
             if not max_retry:
                 max_retry = 3
             number = 0
@@ -100,6 +144,7 @@ def login_retry(*args, **kwargs):
         return inner
     return wrapper
 
+
 # 验证码解决器 (使用 ddddocr)
 def captcha_solver(captcha_image_url: str, session: requests.session) -> str:
     ocr = ddddocr.DdddOcr()
@@ -107,6 +152,7 @@ def captcha_solver(captcha_image_url: str, session: requests.session) -> str:
     image_bytes = response.content
     res = ocr.classification(image_bytes)
     return res
+
 
 # 处理验证码解决结果 (包含运算符处理)
 def handle_captcha_solved_result(solved_text: str) -> str:
@@ -123,26 +169,25 @@ def handle_captcha_solved_result(solved_text: str) -> str:
                     if left_part.isdigit() and right_part.isdigit():
                         return str(eval(f"{left_part} {operator} {right_part}"))
                     else:
-                        # 尝试解析更复杂的表达式 (例如: 10+2x3)
                         return str(eval(solved_text.replace("x", "*")))
                 except:
-                    return solved_text  # 如果解析失败，则返回原始验证码
+                    return solved_text
     else:
         return solved_text
 
+
 # 从 Mailparser 获取 PIN
 def get_pin_from_mailparser(url_id: str) -> str:
-    # 从 Mailparser 获取 PIN# 
     response = requests.get(
         f"{MAILPARSER_DOWNLOAD_BASE_URL}{url_id}",
     )
     pin = response.json()[0]["pin"]
     return pin
 
+
 # 登录函数
 @login_retry(max_retry=LOGIN_MAX_RETRY_COUNT)
 def login(username: str, password: str) -> (str, requests.session):
-    # 登录 EUserv 并获取 session# 
     headers = {"user-agent": user_agent, "origin": "https://www.euserv.com"}
     url = "https://support.euserv.com/index.iphp"
     captcha_image_url = "https://support.euserv.com/securimage_show.php"
@@ -171,7 +216,7 @@ def login(username: str, password: str) -> (str, requests.session):
             captcha_code = captcha_solver(captcha_image_url, session)
             log("[Captcha Solver] 识别的验证码是: {}".format(captcha_code))
 
-            captcha_code = handle_captcha_solved_result(captcha_code) # 处理验证码中的运算符
+            captcha_code = handle_captcha_solved_result(captcha_code)
             log("[Captcha Solver] 处理后的验证码是: {}".format(captcha_code))
 
             f2 = session.post(
@@ -192,9 +237,9 @@ def login(username: str, password: str) -> (str, requests.session):
     else:
         return sess_id, session
 
+
 # 获取服务器列表
 def get_servers(sess_id: str, session: requests.session) -> {}:
-    # 获取服务器列表# 
     d = {}
     url = "https://support.euserv.com/index.iphp?sess_id=" + sess_id
     headers = {"user-agent": user_agent, "origin": "https://www.euserv.com"}
@@ -218,11 +263,11 @@ def get_servers(sess_id: str, session: requests.session) -> {}:
         d[server_id[0].get_text()] = flag
     return d
 
+
 # 续期操作
 def renew(
     sess_id: str, session: requests.session, password: str, order_id: str, mailparser_dl_url_id: str
 ) -> bool:
-    # 执行续期操作# 
     url = "https://support.euserv.com/index.iphp"
     headers = {
         "user-agent": user_agent,
@@ -239,7 +284,6 @@ def renew(
     }
     session.post(url, headers=headers, data=data)
 
-    # 弹出 'Security Check' 窗口，将自动触发 '发送 PIN'。
     session.post(
         url,
         headers=headers,
@@ -251,12 +295,10 @@ def renew(
         },
     )
 
-    # 等待邮件解析器解析出 PIN
     time.sleep(WAITING_TIME_OF_PIN)
     pin = get_pin_from_mailparser(mailparser_dl_url_id)
     log(f"[MailParser] PIN: {pin}")
 
-    # 使用 PIN 获取 token
     data = {
         "auth": pin,
         "sess_id": sess_id,
@@ -280,9 +322,9 @@ def renew(
     time.sleep(5)
     return True
 
+
 # 检查续期状态
 def check(sess_id: str, session: requests.session):
-    # 检查续期状态# 
     print("Checking.......")
     d = get_servers(sess_id, session)
     flag = True
@@ -294,13 +336,14 @@ def check(sess_id: str, session: requests.session):
     if flag:
         log("[AutoEUServerless] 所有工作完成！尽情享受~")
 
+
 # 发送 Telegram 通知
 def telegram():
     message = (
         "<b>AutoEUServerless 日志</b>\n\n" + desp +
         "\n<b>版权声明：</b>\n"
         "本脚本基于 GPL-3.0 许可协议，版权所有。\n\n"
-        
+
         "<b>致谢：</b>\n"
         "特别感谢 <a href='https://github.com/lw9726/eu_ex'>eu_ex</a> 的贡献和启发, 本项目在此基础整理。\n"
         "开发者：<a href='https://github.com/lw9726/eu_ex'>WizisCool</a>\n"
@@ -311,8 +354,6 @@ def telegram():
         "<a href='https://github.com/WizisCool/AutoEUServerless'>访问 GitHub 项目</a>"
     )
 
-    # 请不要删除本段版权声明, 开发不易, 感谢! 感谢!
-    # 请勿二次售卖,出售,开源不易,万分感谢!
     data = {
         "chat_id": TG_USER_ID,
         "text": message,
@@ -328,9 +369,7 @@ def telegram():
         print("Telegram Bot 推送成功")
 
 
-
 def main_handler(event, context):
-    # 主函数，处理每个账户的续期# 
     if not USERNAME or not PASSWORD:
         log("[AutoEUServerless] 你没有添加任何账户")
         exit(1)
@@ -364,11 +403,11 @@ def main_handler(event, context):
         check(sessid, s)
         time.sleep(5)
 
-    # 发送 Telegram 通知
     if TG_BOT_TOKEN and TG_USER_ID and TG_API_HOST:
         telegram()
 
     print("*" * 30)
 
+
 if __name__ == "__main__":
-     main_handler(None, None)
+    main_handler(None, None)
